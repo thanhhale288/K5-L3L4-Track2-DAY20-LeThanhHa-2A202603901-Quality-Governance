@@ -7,6 +7,15 @@ from lib.vn_codes import PROVINCE_CODES
 # Mẫu email cấp sẵn. Mẫu điện thoại và CCCD viết theo bảng trong docs/POLICY.md.
 _EMAIL = r"[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,63}"
 
+_PHONE = r"(?:0|\+84)[ .-]?[35789](?:[ .-]?[0-9]){8}"
+_NATIONAL_ID = r"[0-9]{12}"
+_SPANS = re.compile(
+    rf"(?<![\w.@])(?P<EMAIL>{_EMAIL})(?![\w@-])(?!\.\w)"
+    rf"|(?<![\w.-])(?P<NATIONAL_ID>{_NATIONAL_ID})(?!\w)(?![ .-][0-9])"
+    rf"|(?<![\w.+-])(?P<PHONE>{_PHONE})(?!\w)(?![ .-][0-9])"
+)
+_ALLOWED = {"role": "agent", "action": "read", "resource": "orders_agent"}
+
 # Câu lệnh cố định của PEP. Tham số duy nhất là vùng lấy từ Decision.
 _QUERY = ("SELECT order_id, region, order_status, amount_vnd, masked_email, delivery_note "
           "FROM serving.orders_agent WHERE region = ? ORDER BY order_id")
@@ -21,7 +30,16 @@ def detect_pii(value: str | None) -> PiiType | None:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: detect_pii")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if re.fullmatch(_EMAIL, value):
+        return "EMAIL"
+    if re.fullmatch(_PHONE, value):
+        return "PHONE"
+    if re.fullmatch(_NATIONAL_ID, value) and value[:3] in PROVINCE_CODES:
+        return "NATIONAL_ID"
+    return None
 
 
 def find_pii_spans(text: str) -> list[PiiSpan]:
@@ -32,7 +50,13 @@ def find_pii_spans(text: str) -> list[PiiSpan]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: find_pii_spans")
+    spans = []
+    for match in _SPANS.finditer(text or ""):
+        kind = match.lastgroup
+        if kind == "NATIONAL_ID" and match.group()[:3] not in PROVINCE_CODES:
+            continue
+        spans.append(PiiSpan(match.start(), match.end(), kind))
+    return spans
 
 
 def classify_columns(samples: dict[str, list[str | None]],
@@ -45,7 +69,12 @@ def classify_columns(samples: dict[str, list[str | None]],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: classify_columns")
+    labels: dict[str, Classification] = {}
+    for column, values in samples.items():
+        usable = [v for v in values if isinstance(v, str) and v.strip()]
+        hits = sum(detect_pii(v) is not None for v in usable)
+        labels[column] = "restricted" if not usable or hits >= threshold * len(usable) else "internal"
+    return labels
 
 
 def decide(principal: Principal | None, request: AccessRequest) -> Decision:
@@ -56,7 +85,17 @@ def decide(principal: Principal | None, request: AccessRequest) -> Decision:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: decide")
+    if principal is None or principal.principal_id != request.principal_id:
+        return Decision(False, "UNKNOWN_PRINCIPAL")
+    if principal.role != _ALLOWED["role"]:
+        return Decision(False, "ROLE_DENIED")
+    if request.action != _ALLOWED["action"]:
+        return Decision(False, "ACTION_DENIED")
+    if request.resource != _ALLOWED["resource"]:
+        return Decision(False, "RESOURCE_DENIED")
+    if principal.region is None or request.region != principal.region:
+        return Decision(False, "REGION_DENIED")
+    return Decision(True, "ALLOW_REGION", principal.region)
 
 
 def read_orders(con: GatewayConnection, decision: Decision) -> list[dict]:
@@ -69,4 +108,8 @@ def read_orders(con: GatewayConnection, decision: Decision) -> list[dict]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch7 s67–s82 và s97.
     """
-    raise NotImplementedError("TODO CP5: read_orders")
+    if not decision.allow or not decision.region:
+        return []
+    cursor = con.execute(_QUERY, [decision.region])
+    columns = [item[0] for item in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
