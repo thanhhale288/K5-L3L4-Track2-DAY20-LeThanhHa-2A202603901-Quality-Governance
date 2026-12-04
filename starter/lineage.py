@@ -34,7 +34,9 @@ def build_run_event(context: RunContext, event_type: str, inputs: list[DatasetRe
     if event_type not in {"START", "COMPLETE", "FAIL"}:
         raise ValueError("Loại sự kiện lineage chưa được hỗ trợ")
     sources = [dataset(ref) for ref in sorted(inputs)]
-    raise NotImplementedError("TODO CP4: build_run_event")
+    targets = ([dataset(ref, column_lineage_facet(ref, column_edges)) for ref in sorted(outputs)]
+               if event_type == "COMPLETE" else [])
+    return to_wire(context, event_type, sources, targets)
 
 
 def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
@@ -50,4 +52,37 @@ def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
-    raise NotImplementedError("TODO CP4: trace_impact")
+    runs = defaultdict(list)
+    for event in events:
+        if event["run"]["runId"] in run_ids:
+            runs[event["run"]["runId"]].append(event)
+    observed = set()
+    for run in runs.values():
+        run = sorted(run, key=lambda e: e["eventTime"])
+        jobs = {(e["job"]["namespace"], e["job"]["name"]) for e in run}
+        if [e["eventType"] for e in run] != ["START", "COMPLETE"] or len(jobs) != 1:
+            continue
+        observed.update(_edges(run[-1]))
+    covered = len(expected_edges & observed)
+    confirmed = reachable(origin, observed)
+    possible = reachable(origin, observed | expected_edges)
+    impacts, paths = {}, {}
+    for node, path in possible.items():
+        if node == origin:
+            continue
+        key = f"{node.name}/{node.field}"
+        impacts[key] = "CONFIRMED_IMPACT" if node in confirmed else "POSSIBLE_IMPACT"
+        paths[key] = confirmed.get(node, path)
+    return ImpactResult(f"{covered}/{len(expected_edges)}", sorted(observed), impacts, paths)
+
+
+def _edges(event: dict) -> set[ColumnEdge]:
+    edges = set()
+    for output in event["outputs"]:
+        fields = output.get("facets", {}).get("columnLineage", {}).get("fields", {})
+        for field, mapping in fields.items():
+            target = ColumnRef(output["namespace"], output["name"], field)
+            for source in mapping["inputFields"]:
+                edges.add(ColumnEdge(ColumnRef(source["namespace"], source["name"], source["field"]),
+                                     target))
+    return edges
